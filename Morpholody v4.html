@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Morpholody</title>
+<style>
+html,body{margin:0;height:100%;background:#000;color:#fff;font-family:system-ui,-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif;overflow:hidden}
+#stage{position:fixed;inset:0}
+#stage>*{position:absolute;inset:0;width:100%;height:100%}
+video{object-fit:cover}
+canvas{pointer-events:none}
+.btn{position:fixed;display:grid;place-items:center;border:2px solid #fff;background:rgba(0,0,0,.35);color:#fff;border-radius:50%;cursor:pointer;font-size:18px;text-shadow:0 0 4px #000;padding:0}
+.btn:active{background:rgba(255,255,255,.4)}
+.sm{width:44px;height:44px;right:calc(16px + env(safe-area-inset-right,0px))}
+#shutter{width:72px;height:72px;right:calc(12px + env(safe-area-inset-right,0px));top:50%;margin-top:-10px;border-width:5px}
+#bUp{top:calc(14px + env(safe-area-inset-top,0px))}
+#bBin{top:calc(66px + env(safe-area-inset-top,0px))}
+#bLive{top:calc(118px + env(safe-area-inset-top,0px))}
+#bBin.on{background:#fff;color:#000;text-shadow:none}
+#play{width:56px;height:56px;left:calc(14px + env(safe-area-inset-left,0px));bottom:calc(14px + env(safe-area-inset-bottom,0px))}
+#bSet{width:44px;height:44px;left:calc(80px + env(safe-area-inset-left,0px));bottom:calc(20px + env(safe-area-inset-bottom,0px))}
+#panel{position:fixed;left:calc(134px + env(safe-area-inset-left,0px));bottom:calc(14px + env(safe-area-inset-bottom,0px));display:none;grid-template-columns:auto 130px auto;gap:4px 8px;align-items:center;font-size:12px;text-shadow:0 0 4px #000,0 0 2px #000;background:rgba(0,0,0,.4);padding:8px 12px;border-radius:10px;max-width:calc(100vw - 260px)}
+#panel.show{display:grid}
+#panel label{white-space:nowrap}
+#panel input[type=range]{width:130px}
+#panel select{grid-column:2/4}
+#brand{position:fixed;top:calc(12px + env(safe-area-inset-top,0px));left:calc(16px + env(safe-area-inset-left,0px));font-size:20px;font-weight:700;letter-spacing:.04em;text-shadow:0 0 6px #000,0 0 2px #000;pointer-events:none}
+#toast{position:fixed;top:14px;left:50%;transform:translateX(-50%);background:rgba(0,0,0,.65);padding:8px 14px;border-radius:8px;font-size:13px;opacity:0;transition:opacity .3s;pointer-events:none}
+#toast.show{opacity:1}
+</style>
+</head>
+<body>
+<div id="stage"><video id="video" playsinline muted autoplay></video><canvas id="ph"></canvas><canvas id="ui"></canvas></div>
+
+<div id="brand">Morpholody</div>
+<button class="btn sm" id="bUp" title="画像をアップロード">⬆</button>
+<button class="btn sm" id="bBin" title="白黒2値・ピクセレート">◩</button>
+<button class="btn sm" id="bLive" title="カメラに戻る">↺</button>
+<button class="btn" id="shutter" title="撮影"></button>
+<button class="btn" id="play" title="演奏 / 停止">▶</button>
+<button class="btn" id="bSet" title="設定">⚙</button>
+<input type="file" id="file" accept="image/*" hidden>
+
+<div id="panel">
+  <label>音域（トラック数）</label><input type="range" id="sN" min="6" max="48" value="18"><span id="vN"></span>
+  <label>ピクセル幅（トラック幅のn倍）</label><input type="range" id="sK" min="1" max="8" step="1" value="3"><span id="vK"></span>
+  <label>下限音</label><input type="range" id="sB" min="24" max="72" step="1" value="48"><span id="vB"></span>
+  <label>閾値</label><input type="range" id="sT" min="10" max="245" value="120"><span id="vT"></span>
+  <label>演奏速度</label><input type="range" id="sS" min="1" max="10" step="0.1" value="5"><span id="vS"></span>
+  <label>音階</label>
+  <select id="scale"><option value="0">半音階</option><option value="1" selected>メジャー</option><option value="2">ペンタトニック</option></select>
+  <label><input type="checkbox" id="inv"> 白黒反転</label>
+  <label style="grid-column:2/4"><input type="checkbox" id="loop" checked> ループ</label>
+</div>
+<div id="toast"></div>
+
+<script>
+const $=id=>document.getElementById(id);
+const video=$('video'),ph=$('ph'),ui=$('ui'),pctx=ph.getContext('2d'),uctx=ui.getContext('2d');
+const SCALES=[[0,1,2,3,4,5,6,7,8,9,10,11],[0,2,4,5,7,9,11],[0,3,5,7,10]];
+const NAMES=['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const BASE=48; // C3
+let W,H,photoUp=false,photo=null,bin=false,grid=null,playing=false,pos=0,lastC=-1,t0=0,active=[];
+const S={base:48,N:18,k:3,thr:120,spd:5,scale:1,inv:false,loop:true};
+
+function toast(m){const t=$('toast');t.textContent=m;t.classList.add('show');clearTimeout(toast.h);toast.h=setTimeout(()=>t.classList.remove('show'),2500)}
+function cover(sw,sh,dw,dh){const s=Math.max(dw/sw,dh/sh),w=dw/s,h=dh/s;return[(sw-w)/2,(sh-h)/2,w,h]}
+
+// ---- pitch / audio ----
+function midiOf(p){const ok=m=>SCALES[S.scale].includes(m%12);let m=S.base;while(!ok(m))m++;while(p>0){m++;if(ok(m))p--}return m} // 絶対音高のスケール音から下限以上を切り出す
+const secOf=()=>11-S.spd; // 速度1.0→10秒/周, 10.0→1秒/周
+let ac,master;
+function audio(){if(!ac){ac=new(window.AudioContext||window.webkitAudioContext)();const c=ac.createDynamicsCompressor();master=ac.createGain();master.gain.value=.5;master.connect(c);c.connect(ac.destination)}if(ac.state==='suspended')ac.resume()}
+function note(p,dur){
+  const f=440*2**((midiOf(p)-69)/12),n=ac.currentTime,o=ac.createOscillator(),g=ac.createGain();
+  o.type='triangle';o.frequency.value=f;
+  g.gain.setValueAtTime(0,n);g.gain.linearRampToValueAtTime(.35,n+.01);
+  g.gain.setValueAtTime(.3,n+Math.max(.02,dur-.05));g.gain.linearRampToValueAtTime(0,n+dur+.08);
+  o.connect(g);g.connect(master);o.start(n);o.stop(n+dur+.1);
+}
+
+// ---- image -> grid ----
+function rebuild(){
+  pctx.clearRect(0,0,W,H);grid=null;
+  if(!photo)return;
+  const rows=S.N/S.k,cell=H/rows,cols=Math.max(1,Math.round(W/cell));
+  const sm=document.createElement('canvas');sm.width=cols;sm.height=rows;
+  const x=sm.getContext('2d',{willReadFrequently:true});x.imageSmoothingQuality='high';
+  const[sx,sy,sw,sh]=cover(photo.width,photo.height,W,H);
+  x.drawImage(photo,sx,sy,sw,sh,0,0,cols,rows);
+  const d=x.getImageData(0,0,cols,rows),px=d.data,tg=new Uint8Array(S.N*cols);
+  for(let r=0;r<rows;r++)for(let c=0;c<cols;c++){
+    const i=(r*cols+c)*4,l=.299*px[i]+.587*px[i+1]+.114*px[i+2];
+    let b=l<S.thr;if(S.inv)b=!b;
+    const v=b?0:255;px[i]=px[i+1]=px[i+2]=v;px[i+3]=b?128:0;
+    if(b)for(let j=0;j<S.k;j++)tg[(r*S.k+j)*cols+c]=1;
+  }
+  // regions: horizontal runs on each track; starts[c] = [{t,len}]
+  const starts=Array.from({length:cols},()=>[]);
+  for(let t=0;t<S.N;t++)for(let c=0;c<cols;c++){
+    if(tg[t*cols+c]&&(c===0||!tg[t*cols+c-1])){let l=1;while(c+l<cols&&tg[t*cols+c+l])l++;starts[c].push({t,len:l})}
+  }
+  grid={cols,starts};
+  if(bin){x.putImageData(d,0,0);if(photoUp){pctx.imageSmoothingEnabled=true;pctx.drawImage(photo,sx,sy,sw,sh,0,0,W,H)}pctx.imageSmoothingEnabled=false;pctx.drawImage(sm,0,0,W,H)}
+  else pctx.drawImage(photo,sx,sy,sw,sh,0,0,W,H);
+}
+function setPhoto(src,w,h,up){photoUp=!!up;const c=document.createElement('canvas');c.width=w;c.height=h;c.getContext('2d').drawImage(src,0,0);photo=c;bin=false;$('bBin').classList.remove('on');stop();rebuild()}
+
+// ---- playback ----
+function play(){
+  if(!photo||!grid){toast('先に撮影するか画像をアップロードしてください');return}
+  audio();playing=true;pos=0;lastC=-1;t0=performance.now();active=[];$('play').textContent='■';
+}
+function stop(){playing=false;pos=0;active=[];$('play').textContent='▶'}
+function step(now){
+  const cols=grid.cols;pos=(now-t0)/1000/secOf()*cols;
+  const cd=secOf()/cols,end=Math.min(Math.floor(pos),cols-1);
+  for(let c=lastC+1;c<=end;c++)for(const n of grid.starts[c]){note(S.N-1-n.t,n.len*cd)}
+  lastC=end;
+  if(pos>=cols){if(S.loop){pos=0;lastC=-1;t0=now;active=[]}else stop()}
+}
+
+// ---- drawing ----
+function draw(){
+  uctx.clearRect(0,0,W,H);
+  const th=H/S.N;
+  uctx.shadowColor='rgba(0,0,0,.7)';uctx.shadowBlur=3;
+  uctx.strokeStyle='rgba(255,255,255,.4)';uctx.lineWidth=1;uctx.beginPath();
+  for(let t=0;t<=S.N;t++){const y=Math.round(t*th)+.5;uctx.moveTo(0,y);uctx.lineTo(W,y)}
+  uctx.stroke();
+  if(th>=10){uctx.fillStyle='#fff';uctx.font=Math.min(13,th*.75)+'px system-ui';uctx.textBaseline='middle';
+    for(let t=0;t<S.N;t++){const m=midiOf(S.N-1-t);uctx.fillText(NAMES[m%12]+(Math.floor(m/12)-1),8,(t+.5)*th)}}
+  if(playing&&grid){const x=pos/grid.cols*W;uctx.fillStyle='#fff';uctx.shadowBlur=8;uctx.fillRect(x-1,0,2,H)}
+  uctx.shadowBlur=0;
+}
+function frame(now){requestAnimationFrame(frame);if(playing&&grid)step(now);draw()}
+
+// ---- UI wiring ----
+function resize(){W=innerWidth;H=innerHeight;ph.width=ui.width=W;ph.height=ui.height=H;stop();rebuild()}
+addEventListener('resize',resize);
+function slider(id,key,vid,fmt){const e=$(id),v=$(vid);const f=()=>{S[key]=+e.value;v.textContent=fmt?fmt(S[key]):S[key]};e.oninput=()=>{f();if(key==='N'||key==='k'||key==='thr')rebuild()};f()}
+let Nraw=18;
+function norm(){S.N=Math.max(S.k,Math.round(Nraw/S.k)*S.k);$('vN').textContent=S.N}
+$('sN').oninput=e=>{Nraw=+e.target.value;norm();rebuild()};
+$('sK').oninput=e=>{S.k=+e.target.value;$('vK').textContent='×'+S.k;norm();rebuild()};
+$('sT').oninput=e=>{S.thr=+e.target.value;$('vT').textContent=S.thr;rebuild()};
+$('sS').oninput=e=>{S.spd=+e.target.value;$('vS').textContent=S.spd.toFixed(1)};
+$('sB').oninput=e=>{S.base=+e.target.value;const m=S.base;$('vB').textContent=NAMES[m%12]+(Math.floor(m/12)-1)};
+['sK','sT','sS','sB'].forEach(id=>$(id).oninput({target:$(id)}));
+$('scale').onchange=e=>{S.scale=+e.target.value};
+$('inv').onchange=e=>{S.inv=e.target.checked;rebuild()};
+$('loop').onchange=e=>{S.loop=e.target.checked};
+$('bSet').onclick=()=>$('panel').classList.toggle('show');
+$('play').onclick=()=>playing?stop():play();
+function capture(){if(!video.videoWidth){toast('カメラ映像がありません。アップロードを使ってください');return false}setPhoto(video,video.videoWidth,video.videoHeight);return true}
+$('shutter').onclick=capture;
+$('bBin').onclick=()=>{if(!photo&&!capture())return;bin=!bin;$('bBin').classList.toggle('on',bin);rebuild()};
+$('bLive').onclick=()=>{photo=null;photoUp=false;bin=false;$('bBin').classList.remove('on');stop();rebuild()};
+$('bUp').onclick=()=>$('file').click();
+$('file').onchange=async e=>{const f=e.target.files[0];if(!f)return;try{const b=await createImageBitmap(f);setPhoto(b,b.width,b.height,true)}catch(_){toast('画像を読み込めませんでした')}e.target.value=''};
+
+(async()=>{
+  try{video.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}},audio:false})}
+  catch(_){toast('カメラを使えません（許可・HTTPSを確認）。画像のアップロードは使えます')}
+})();
+resize();requestAnimationFrame(frame);
+</script>
+</body>
+</html>
